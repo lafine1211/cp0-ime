@@ -127,6 +127,21 @@ fi
 
 ---
 
+## AppStore 公開手順 (`czdev`)
+
+[CardputerZero-AppBuilder](https://github.com/CardputerZero/CardputerZero-AppBuilder) の `czdev` CLI を使って公開用 `.deb` をビルド・提出できます（公開提出前に GitHub リポジトリを Public に切り替えてください）。
+
+```bash
+# 1. ARM64 .deb パッケージをビルド (build/cp0-ime_0.1.0_arm64.deb)
+./scripts/build-deb.sh
+
+# 2. czdev でログイン＆ストアへ公開申請 (PR 作成)
+/path/to/CardputerZero-AppBuilder/czdev login
+/path/to/CardputerZero-AppBuilder/czdev publish --deb build/cp0-ime_0.1.0_arm64.deb
+```
+
+---
+
 ## トラブルシューティング・アンインストール
 
 - **変換候補が出ずひらがなのままになる場合**:
