@@ -20,7 +20,7 @@ CardputerZero は画面とキーボードの経路が 2 系統に分かれてお
 
 ### 1. 内蔵 LCD ターミナルでの自動起動
 
-`/home/<username>/.bashrc` の設定により、内蔵 LCD ターミナル（`TERM=st-256color` かつ非 SSH・対話端末）を開くと自動で `cp0-ime` が起動します。
+`~/.bashrc` の設定により、内蔵 LCD ターミナル（`TERM=st-256color` かつ非 SSH・対話端末）を開くと自動で `cp0-ime` が起動します。
 
 - **SSH 接続時**や **HDMI 接続時の `lxterminal`**（`uim-fep` 用）では起動せず、競合しません。
 
@@ -139,5 +139,5 @@ fi
   CP0_IME_ACTIVE=1 bash
   ```
 - **アンインストール**:
-  1. `/home/<username>/.bashrc` から `cp0-ime` のブロックを削除
+  1. `~/.bashrc` から `cp0-ime` のブロックを削除
   2. `sudo rm -f /usr/local/bin/cp0-ime`
