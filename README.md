@@ -12,7 +12,28 @@ CardputerZero は画面とキーボードの経路が 2 系統に分かれてお
   - `STKeyEncoder::encode` が `Ctrl+Space`（`\x00`）を破棄する仕様のため、日英切替には **`Ctrl+J`** を割り当てています。
 - **軽量構成**:
   - 外部クレート依存なし（Rust 標準ライブラリ + POSIX FFI のみ）で、バイナリサイズは約 325 KB です。
-  - 変換エンジンには実機にプリインストールされている `/usr/lib/aarch64-linux-gnu/libanthy.so.1` を `dlopen` で動的ロードして使用します（Anthy が見つからない環境でも、ひらがな・カタカナ入力のみフォールバック動作します）。
+  - 変換エンジンには CardputerZero（Debian 13 trixie）の `apt` で導入した `/usr/lib/aarch64-linux-gnu/libanthy.so.1` を `dlopen` で動的ロードして使用します（Anthy が見つからない環境でも、ひらがな・カタカナ入力のみフォールバック動作します）。
+
+---
+
+## 前提：CardputerZero への Anthy 導入手順
+
+CardputerZero の初期イメージには Anthy（かな漢字変換エンジン・辞書）が入っていません。
+
+- **AppStore（または `sudo apt install ./cp0-ime_0.1.0_arm64.deb`）から入れる場合**: パッケージの依存関係（`Depends: anthy, libanthy1t64 | libanthy1`）により、必要な Anthy パッケージも自動でインストールされます。
+- **バイナリ単体を手動で配置する場合**: 事前に CardputerZero 上で以下のコマンドを実行して Anthy を導入してください。
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends anthy libanthy1t64
+```
+
+> [!NOTE]
+> - CardputerZero（RAM 512MB / Debian 13 trixie）では、不要な関連パッケージを増やさないため `--no-install-recommends` の指定をおすすめします。また、`libcamera` 等の更新によるカメラアプリの動作不良を避けるため、一括の `apt upgrade` は行わず新規パッケージ追加のみに留める運用が安全です。
+> - 導入後、`/usr/lib/aarch64-linux-gnu/libanthy.so.1` が存在すれば kanji 変換が有効になります：
+>   ```bash
+>   ls -l /usr/lib/aarch64-linux-gnu/libanthy.so.1
+>   ```
 
 ---
 
