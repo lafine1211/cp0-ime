@@ -63,6 +63,75 @@ fn write_all(fd: c_int, mut data: &[u8]) {
     }
 }
 
+/// Rewrites the child's output for UISTPage.
+///
+/// UISTPage's Backspace (0x08) moves one cell left and, when that cell is the right half of a
+/// wide character, one more cell. Shells already send one 0x08 per cell (bash erases a
+/// full-width character with `\b\b\e[K`), so each wide character was erased with 4 cells of
+/// movement and the cursor ran into the prompt. `CSI D` moves exactly one cell in UISTPage,
+/// so a 0x08 outside escape sequences is sent as `\e[D`.
+#[derive(Default)]
+struct OutputFilter {
+    state: OutState,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum OutState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    /// OSC/DCS/APC/PM/SOS string, ended by BEL or ESC \.
+    Str,
+    StrEsc,
+}
+
+impl OutputFilter {
+    fn filter(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        for &b in input {
+            match self.state {
+                OutState::Ground => {
+                    if b == 0x08 {
+                        out.extend_from_slice(b"\x1b[D");
+                        continue;
+                    }
+                    if b == 0x1b {
+                        self.state = OutState::Esc;
+                    }
+                }
+                OutState::Esc => {
+                    self.state = match b {
+                        b'[' => OutState::Csi,
+                        b']' | b'P' | b'_' | b'^' | b'X' => OutState::Str,
+                        // Intermediate bytes (ESC ( B, ESC # 8, ...) keep the sequence open.
+                        0x20..=0x2f => OutState::Esc,
+                        0x1b => OutState::Esc,
+                        _ => OutState::Ground,
+                    };
+                }
+                OutState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.state = OutState::Ground;
+                    } else if b == 0x1b {
+                        self.state = OutState::Esc;
+                    }
+                }
+                OutState::Str => {
+                    if b == 0x07 {
+                        self.state = OutState::Ground;
+                    } else if b == 0x1b {
+                        self.state = OutState::StrEsc;
+                    }
+                }
+                OutState::StrEsc => {
+                    self.state = if b == b'\\' { OutState::Ground } else { OutState::Str };
+                }
+            }
+            out.push(b);
+        }
+    }
+}
+
 struct OverlayState {
     drawn_cols: usize,
 }
@@ -356,6 +425,8 @@ fn main() {
     ];
 
     let mut buf = [0u8; 4096];
+    let mut out_filter = OutputFilter::default();
+    let mut filtered: Vec<u8> = Vec::with_capacity(buf.len() * 3);
 
     loop {
         if WINCH_FLAG.swap(false, Ordering::SeqCst) {
@@ -386,7 +457,9 @@ fn main() {
                 break;
             }
             overlay.clear();
-            write_all(ffi::STDOUT_FILENO, &buf[..n as usize]);
+            filtered.clear();
+            out_filter.filter(&buf[..n as usize], &mut filtered);
+            write_all(ffi::STDOUT_FILENO, &filtered);
             overlay.draw(&ime);
         }
 
@@ -445,4 +518,44 @@ fn main() {
         std::process::exit(ffi::wexitstatus(status));
     }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutputFilter;
+
+    fn run(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut f = OutputFilter::default();
+        let mut out = Vec::new();
+        for c in chunks {
+            f.filter(c, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn backspace_becomes_cursor_left() {
+        // What bash sends to erase one full-width character.
+        assert_eq!(run(&[b"\x08\x08\x1b[K"]), b"\x1b[D\x1b[D\x1b[K".to_vec());
+    }
+
+    #[test]
+    fn utf8_and_plain_text_pass_through() {
+        let s = "日本語 abc\r\n".as_bytes();
+        assert_eq!(run(&[s]), s.to_vec());
+    }
+
+    #[test]
+    fn backspace_inside_sequences_is_kept() {
+        assert_eq!(run(&[b"\x1b[1\x08m"]), b"\x1b[1\x08m".to_vec());
+        assert_eq!(run(&[b"\x1b]0;t\x08\x07\x08"]), b"\x1b]0;t\x08\x07\x1b[D".to_vec());
+        assert_eq!(run(&[b"\x1b]0;t\x1b\\\x08"]), b"\x1b]0;t\x1b\\\x1b[D".to_vec());
+        assert_eq!(run(&[b"\x1b(B\x08"]), b"\x1b(B\x1b[D".to_vec());
+    }
+
+    #[test]
+    fn state_survives_split_reads() {
+        assert_eq!(run(&[b"\x1b", b"[K\x08"]), b"\x1b[K\x1b[D".to_vec());
+        assert_eq!(run(&[b"\x1b[", b"\x08m"]), b"\x1b[\x08m".to_vec());
+    }
 }
