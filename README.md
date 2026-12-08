@@ -29,8 +29,8 @@ sudo apt-get install -y --no-install-recommends anthy libanthy1t64
 ```
 
 > [!NOTE]
-> - CardputerZero（RAM 512MB / Debian 13 trixie）では、不要な関連パッケージを増やさないため `--no-install-recommends` の指定をおすすめします。また、`libcamera` 等の更新によるカメラアプリの動作不良を避けるため、一括の `apt upgrade` は行わず新規パッケージ追加のみに留める運用が安全です。
-> - 導入後、`/usr/lib/aarch64-linux-gnu/libanthy.so.1` が存在すれば kanji 変換が有効になります：
+> - CardputerZero（RAM 512MB / Debian 13 trixie）では、不要な関連パッケージを増やさないため `--no-install-recommends` の指定をおすすめします。
+> - 導入後、`/usr/lib/aarch64-linux-gnu/libanthy.so.1` が存在すればかな漢字変換が有効になります：
 >   ```bash
 >   ls -l /usr/lib/aarch64-linux-gnu/libanthy.so.1
 >   ```
@@ -39,13 +39,15 @@ sudo apt-get install -y --no-install-recommends anthy libanthy1t64
 
 ## 基本的な使い方
 
-### 1. 内蔵 LCD ターミナルでの自動起動
+### 1. アプリ一覧から起動
 
-`~/.bashrc` の設定により、内蔵 LCD ターミナル（`TERM=st-256color` かつ非 SSH・対話端末）を開くと自動で `cp0-ime` が起動します。
+パッケージを入れると、ランチャーのアプリ一覧に **JP Terminal** が加わります。開くと、日本語入力が使えるシェル（bash）が内蔵ターミナルと同じ文字色で起動します。
 
-- **SSH 接続時**や **HDMI 接続時の `lxterminal`**（`uim-fep` 用）では起動せず、競合しません。
+### 2. 内蔵ターミナル（CLI）での自動起動（任意）
 
-### 2. 手動起動
+内蔵ターミナルを開いたときにも自動で `cp0-ime` を起動したい場合は、[`~/.bashrc` への自動起動設定](#bashrc-への自動起動設定) を書き足します。内蔵 LCD ターミナル（`TERM=st-256color`）の対話シェルでだけ起動し、SSH 接続や HDMI 接続時のデスクトップのターミナルでは起動しません。
+
+### 3. 手動起動
 
 任意のコマンドをラップして起動することもできます。
 
@@ -59,7 +61,7 @@ cp0-ime -- vim memo.txt
 
 どこから起動しても、ホームディレクトリに移ってからシェル（または `--` のあとのコマンド）を始めます。`cp0-ime -- vim memo.txt` のような相対パスも、ホームディレクトリから見た位置になります。
 
-### 3. 日本語入力の流れ
+### 4. 日本語入力の流れ
 
 1. **`Ctrl + J`** を押すと日本語モード（ひらがな）が ON になり、カーソル位置に色付きの **`[あ]`** バッジ（入力待機状態の目印で、文字としては入力されません）が表示されます。
 2. ローマ字を入力すると、下線付きで **`[にほんごにゅうりょく]`** のようにインライン表示されます。
@@ -135,19 +137,15 @@ cp0-ime -- vim memo.txt
 
 ---
 
-## ビルドとデプロイ
+## ビルド
 
-macOS（Apple Silicon）上の ARM64 Docker コンテナ（`rust:1-bookworm`）でテスト・ビルドし、ADB 経由で実機へ配置できます。
+`scripts/build-deb.sh` がテストとリリースビルドを行い、`build/cp0-ime_<版>_arm64.deb` を作ります。CardputerZero 上（`cargo` と `dpkg-deb` があるとき）ではそのまま、それ以外の環境では ARM64 の Docker コンテナ（`rust:1-bookworm`）の中でビルドします。
 
 ```bash
-# 1. ユニットテストとリリースビルド
-docker run --rm --platform linux/arm64 \
-  -v /Users/<username>/Dev/cp0-ime:/work -w /work rust:1-bookworm \
-  bash -c "cargo test && cargo build --release"
+./scripts/build-deb.sh
 
-# 2. 実機へバイナリを配置
-adb push target/release/cp0-ime /usr/local/bin/cp0-ime
-adb shell "chmod 755 /usr/local/bin/cp0-ime"
+# CardputerZero へ入れる
+sudo apt install ./build/cp0-ime_0.1.4_arm64.deb
 ```
 
 ### `~/.bashrc` への自動起動設定
@@ -173,5 +171,5 @@ fi
   CP0_IME_ACTIVE=1 bash
   ```
 - **アンインストール**:
-  1. `~/.bashrc` から `cp0-ime` のブロックを削除
-  2. `sudo rm -f /usr/local/bin/cp0-ime`
+  1. `~/.bashrc` に自動起動の設定を書き足していた場合は、`cp0-ime` のブロックを削除
+  2. `sudo apt remove cp0-ime`
