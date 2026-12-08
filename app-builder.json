@@ -1,6 +1,6 @@
 {
   "package_name": "cp0-ime",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "app_name": "JP Terminal",
   "bin_name": "cp0-ime",
   "description": "Japanese IME terminal wrapper for CardputerZero built-in LCD",

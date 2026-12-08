@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PKG_NAME="cp0-ime"
-VERSION="0.1.3"
+VERSION="0.1.4"
 ARCH="arm64"
 DEB_NAME="${PKG_NAME}_${VERSION}_${ARCH}.deb"
 

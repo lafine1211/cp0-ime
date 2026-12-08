@@ -502,6 +502,20 @@ fn parse_stdin_events(buf: &[u8]) -> Vec<KeyEvent> {
     events
 }
 
+/// The launcher starts apps with TERM=vt100, so bash's .bashrc sees no colour support and the
+/// prompt and `ls` lose their colours. Its own terminal (CLI) runs bash with
+/// `TERM=st-256color COLORTERM=truecolor`; do the same when started by the launcher.
+fn set_builtin_terminal_env() {
+    if launched_by_launcher(|k| std::env::var_os(k).is_some()) {
+        std::env::set_var("TERM", "st-256color");
+        std::env::set_var("COLORTERM", "truecolor");
+    }
+}
+
+fn launched_by_launcher(has: impl Fn(&str) -> bool) -> bool {
+    has("APPLAUNCH_LINUX_FBDEV_DEVICE") && !has("SSH_CONNECTION")
+}
+
 /// Starts in the user's home directory. The launcher starts apps in /usr/share/APPLaunch.
 fn change_to_home() {
     let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
@@ -572,6 +586,7 @@ fn main() {
             }
         }
         std::env::set_var("CP0_IME_ACTIVE", "1");
+        set_builtin_terminal_env();
 
         let mut ptrs: Vec<*const std::ffi::c_char> = cmd.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(std::ptr::null());
@@ -712,7 +727,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_cursor_report, OutputFilter};
+    use super::{find_cursor_report, launched_by_launcher, OutputFilter};
+
+    #[test]
+    fn launcher_is_detected_by_its_environment() {
+        assert!(launched_by_launcher(|k| k == "APPLAUNCH_LINUX_FBDEV_DEVICE"));
+        assert!(!launched_by_launcher(|_| false));
+        assert!(!launched_by_launcher(|k| k == "APPLAUNCH_LINUX_FBDEV_DEVICE" || k == "SSH_CONNECTION"));
+    }
 
     #[test]
     fn cursor_report_is_found_among_keys() {
