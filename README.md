@@ -20,7 +20,7 @@ CardputerZero は画面とキーボードの経路が 2 系統に分かれてお
 
 CardputerZero の初期イメージには Anthy（かな漢字変換エンジン・辞書）が入っていません。
 
-- **AppStore（または `sudo apt install ./cp0-ime_0.1.2_arm64.deb`）から入れる場合**: パッケージの依存関係（`Depends: anthy, libanthy1t64 | libanthy1`）により、必要な Anthy パッケージも自動でインストールされます。
+- **AppStore（または `sudo apt install ./cp0-ime_0.1.3_arm64.deb`）から入れる場合**: パッケージの依存関係（`Depends: anthy, libanthy1t64 | libanthy1`）により、必要な Anthy パッケージも自動でインストールされます。
 - **バイナリ単体を手動で配置する場合**: 事前に CardputerZero 上で以下のコマンドを実行して Anthy を導入してください。
 
 ```bash

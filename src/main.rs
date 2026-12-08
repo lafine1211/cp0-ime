@@ -163,6 +163,9 @@ impl OutputFilter {
 
 struct OverlayState {
     drawn_cols: usize,
+    /// 1-based (row, col) where the overlay was drawn; `None` when drawn at the saved cursor
+    /// because the terminal did not report the cursor position.
+    at: Option<(usize, usize)>,
 }
 
 fn fd_readable(fd: c_int, timeout_ms: c_int) -> bool {
@@ -176,31 +179,35 @@ fn fd_readable(fd: c_int, timeout_ms: c_int) -> bool {
     rc > 0 && (pfd.revents & ffi::POLLIN) != 0
 }
 
-fn terminal_cols() -> usize {
+/// (rows, cols) of the terminal.
+fn terminal_size() -> (usize, usize) {
     let mut ws = Winsize::default();
     // SAFETY: TIOCGWINSZ fills ws if stdin is a tty
-    if unsafe { ffi::ioctl(ffi::STDIN_FILENO, ffi::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
-        ws.ws_col as usize
+    if unsafe { ffi::ioctl(ffi::STDIN_FILENO, ffi::TIOCGWINSZ, &mut ws) } == 0
+        && ws.ws_col > 0
+        && ws.ws_row > 0
+    {
+        (ws.ws_row as usize, ws.ws_col as usize)
     } else {
-        80
+        (24, 80)
     }
 }
 
-/// Finds a cursor position report `ESC [ row ; col R` and returns `(col, start, end)`.
-fn find_cursor_report(buf: &[u8]) -> Option<(usize, usize, usize)> {
+/// Finds a cursor position report `ESC [ row ; col R` and returns `((row, col), start, end)`.
+fn find_cursor_report(buf: &[u8]) -> Option<((usize, usize), usize, usize)> {
     let mut i = 0;
     while i + 1 < buf.len() {
         if buf[i] == 0x1b && buf[i + 1] == b'[' {
             let mut j = i + 2;
             let mut semis = 0;
+            let mut row = 0usize;
             let mut col = 0usize;
             let mut digits = 0;
             while j < buf.len() {
                 let c = buf[j];
                 if c.is_ascii_digit() {
-                    if semis == 1 {
-                        col = col.saturating_mul(10).saturating_add((c - b'0') as usize);
-                    }
+                    let v = if semis == 1 { &mut col } else { &mut row };
+                    *v = v.saturating_mul(10).saturating_add((c - b'0') as usize);
                     digits += 1;
                 } else if c == b';' && semis == 0 {
                     semis = 1;
@@ -210,7 +217,7 @@ fn find_cursor_report(buf: &[u8]) -> Option<(usize, usize, usize)> {
                 j += 1;
             }
             if j < buf.len() && buf[j] == b'R' && semis == 1 && digits >= 2 {
-                return Some((col, i, j + 1));
+                return Some(((row, col), i, j + 1));
             }
         }
         i += 1;
@@ -218,17 +225,17 @@ fn find_cursor_report(buf: &[u8]) -> Option<(usize, usize, usize)> {
     None
 }
 
-/// Asks the terminal where the cursor is (`CSI 6 n`) and returns its 1-based column.
+/// Asks the terminal where the cursor is (`CSI 6 n`) and returns its 1-based (row, col).
 /// Keys typed while waiting are kept in `pending` for the main loop.
-fn query_cursor_col(pending: &mut Vec<u8>) -> Option<usize> {
+fn query_cursor(pending: &mut Vec<u8>) -> Option<(usize, usize)> {
     write_all(ffi::STDOUT_FILENO, b"\x1b[6n");
     let mut got: Vec<u8> = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
     loop {
-        if let Some((col, a, b)) = find_cursor_report(&got) {
+        if let Some((pos, a, b)) = find_cursor_report(&got) {
             pending.extend_from_slice(&got[..a]);
             pending.extend_from_slice(&got[b..]);
-            return Some(col);
+            return Some(pos);
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() || !fd_readable(ffi::STDIN_FILENO, left.as_millis().max(1) as c_int) {
@@ -248,47 +255,81 @@ fn query_cursor_col(pending: &mut Vec<u8>) -> Option<usize> {
 
 impl OverlayState {
     fn new() -> Self {
-        Self { drawn_cols: 0 }
+        Self {
+            drawn_cols: 0,
+            at: None,
+        }
     }
 
-    /// Wrapping stays off while the overlay is drawn or erased: a wrap on the bottom row would
-    /// scroll the screen, and `CSI u` would then put the cursor one line below the text.
-    fn wrap_guard(seq: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>), autowrap: bool) {
-        seq.extend_from_slice(b"\x1b[u\x1b[?7l");
-        body(seq);
+    /// Writes `body` at `at` (or at the saved cursor), with wrapping off: a wrap on the bottom
+    /// row would scroll the screen and leave the cursor one line below the text. The cursor
+    /// goes back to where it was (CSI s / CSI u).
+    fn write_at(at: Option<(usize, usize)>, body: &[u8], autowrap: bool) {
+        let mut seq = Vec::with_capacity(body.len() + 32);
+        match at {
+            Some((r, c)) => seq.extend_from_slice(format!("\x1b[s\x1b[{r};{c}H").as_bytes()),
+            None => seq.extend_from_slice(b"\x1b[u"),
+        }
+        seq.extend_from_slice(b"\x1b[?7l");
+        seq.extend_from_slice(body);
         if autowrap {
             seq.extend_from_slice(b"\x1b[?7h");
         }
         seq.extend_from_slice(b"\x1b[u");
+        write_all(ffi::STDOUT_FILENO, &seq);
     }
 
     fn clear(&mut self, autowrap: bool) {
         if self.drawn_cols > 0 {
-            let n = self.drawn_cols;
-            let mut seq = Vec::with_capacity(24 + n);
-            Self::wrap_guard(&mut seq, |s| s.resize(s.len() + n, b' '), autowrap);
-            write_all(ffi::STDOUT_FILENO, &seq);
+            Self::write_at(self.at, &vec![b' '; self.drawn_cols], autowrap);
             self.drawn_cols = 0;
         }
     }
 
     fn draw(&mut self, ime: &Ime, autowrap: bool, pending: &mut Vec<u8>) {
         self.clear(autowrap);
-        if ime.render_overlay(usize::MAX).1 == 0 {
+        let full = ime.render_overlay(usize::MAX).1;
+        if full == 0 {
             return;
         }
-        let cols = terminal_cols();
-        let room = match query_cursor_col(pending) {
-            Some(col) => cols.saturating_sub(col.saturating_sub(1)),
-            None => cols,
+        let (rows, cols) = terminal_size();
+        let Some((row, col)) = query_cursor(pending) else {
+            // No position report: draw at the cursor, clipped by wrapping being off.
+            let (rendered, width) = ime.render_overlay(cols);
+            if width > 0 {
+                write_all(ffi::STDOUT_FILENO, b"\x1b[s");
+                Self::write_at(None, rendered.as_bytes(), autowrap);
+                self.at = None;
+                self.drawn_cols = width;
+            }
+            return;
         };
-        let (rendered, width) = ime.render_overlay(room);
+        if col > cols {
+            // Past the last column (pending wrap): CSI u would pull the cursor back onto the
+            // last cell, so leave the screen alone. bash never stops here (it wraps itself).
+            return;
+        }
+        let room = cols + 1 - col;
+        let (at, max) = if full <= room {
+            ((row, col), room)
+        } else {
+            // Not enough room after the cursor: use the start of the next line. On the bottom
+            // row, scroll one line first (IND keeps the column) and put the cursor back on its
+            // text; the next character would have wrapped and scrolled the same way.
+            let mut r = row + 1;
+            if row >= rows {
+                write_all(
+                    ffi::STDOUT_FILENO,
+                    format!("\x1bD\x1b[{};{}H", rows - 1, col).as_bytes(),
+                );
+                r = rows;
+            }
+            ((r, 1), cols)
+        };
+        let (rendered, width) = ime.render_overlay(max);
         if width > 0 {
-            let mut seq = Vec::with_capacity(rendered.len() + 24);
-            seq.extend_from_slice(b"\x1b[s");
-            Self::wrap_guard(&mut seq, |s| s.extend_from_slice(rendered.as_bytes()), autowrap);
-            // wrap_guard starts with CSI u, which here is the position just saved.
-            write_all(ffi::STDOUT_FILENO, &seq);
+            Self::write_at(Some(at), rendered.as_bytes(), autowrap);
+            self.at = Some(at);
             self.drawn_cols = width;
         }
     }
@@ -675,9 +716,9 @@ mod tests {
 
     #[test]
     fn cursor_report_is_found_among_keys() {
-        assert_eq!(find_cursor_report(b"\x1b[10;42R"), Some((42, 0, 8)));
-        assert_eq!(find_cursor_report(b"ka\x1b[3;7Rn"), Some((7, 2, 8)));
-        assert_eq!(find_cursor_report(b"\x1b[A\x1b[2;5R"), Some((5, 3, 9)));
+        assert_eq!(find_cursor_report(b"\x1b[10;42R"), Some(((10, 42), 0, 8)));
+        assert_eq!(find_cursor_report(b"ka\x1b[3;7Rn"), Some(((3, 7), 2, 8)));
+        assert_eq!(find_cursor_report(b"\x1b[A\x1b[2;5R"), Some(((2, 5), 3, 9)));
         assert_eq!(find_cursor_report(b"\x1b[A"), None);
         assert_eq!(find_cursor_report(b"\x1b[10;4"), None);
     }
