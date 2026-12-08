@@ -70,9 +70,23 @@ fn write_all(fd: c_int, mut data: &[u8]) {
 /// full-width character with `\b\b\e[K`), so each wide character was erased with 4 cells of
 /// movement and the cursor ran into the prompt. `CSI D` moves exactly one cell in UISTPage,
 /// so a 0x08 outside escape sequences is sent as `\e[D`.
-#[derive(Default)]
+///
+/// It also follows the child's auto-wrap mode (DECAWM, `CSI ? 7 h/l`), so the overlay can turn
+/// wrapping off while it draws and put back what the child set.
 struct OutputFilter {
     state: OutState,
+    csi: Vec<u8>,
+    autowrap: bool,
+}
+
+impl Default for OutputFilter {
+    fn default() -> Self {
+        Self {
+            state: OutState::Ground,
+            csi: Vec::new(),
+            autowrap: true,
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +114,13 @@ impl OutputFilter {
                     }
                 }
                 OutState::Esc => {
+                    if b == b'c' {
+                        // RIS (full reset) turns auto-wrap back on.
+                        self.autowrap = true;
+                    }
+                    if b == b'[' {
+                        self.csi.clear();
+                    }
                     self.state = match b {
                         b'[' => OutState::Csi,
                         b']' | b'P' | b'_' | b'^' | b'X' => OutState::Str,
@@ -111,9 +132,17 @@ impl OutputFilter {
                 }
                 OutState::Csi => {
                     if (0x40..=0x7e).contains(&b) {
+                        if (b == b'h' || b == b'l') && self.csi.first() == Some(&b'?') {
+                            let set = b == b'h';
+                            if self.csi[1..].split(|&c| c == b';').any(|p| p == b"7") {
+                                self.autowrap = set;
+                            }
+                        }
                         self.state = OutState::Ground;
                     } else if b == 0x1b {
                         self.state = OutState::Esc;
+                    } else if self.csi.len() < 32 {
+                        self.csi.push(b);
                     }
                 }
                 OutState::Str => {
@@ -136,32 +165,131 @@ struct OverlayState {
     drawn_cols: usize,
 }
 
+fn fd_readable(fd: c_int, timeout_ms: c_int) -> bool {
+    let mut pfd = PollFd {
+        fd,
+        events: ffi::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: pfd is valid
+    let rc = unsafe { ffi::poll(&mut pfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & ffi::POLLIN) != 0
+}
+
+fn terminal_cols() -> usize {
+    let mut ws = Winsize::default();
+    // SAFETY: TIOCGWINSZ fills ws if stdin is a tty
+    if unsafe { ffi::ioctl(ffi::STDIN_FILENO, ffi::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+        ws.ws_col as usize
+    } else {
+        80
+    }
+}
+
+/// Finds a cursor position report `ESC [ row ; col R` and returns `(col, start, end)`.
+fn find_cursor_report(buf: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == 0x1b && buf[i + 1] == b'[' {
+            let mut j = i + 2;
+            let mut semis = 0;
+            let mut col = 0usize;
+            let mut digits = 0;
+            while j < buf.len() {
+                let c = buf[j];
+                if c.is_ascii_digit() {
+                    if semis == 1 {
+                        col = col.saturating_mul(10).saturating_add((c - b'0') as usize);
+                    }
+                    digits += 1;
+                } else if c == b';' && semis == 0 {
+                    semis = 1;
+                } else {
+                    break;
+                }
+                j += 1;
+            }
+            if j < buf.len() && buf[j] == b'R' && semis == 1 && digits >= 2 {
+                return Some((col, i, j + 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Asks the terminal where the cursor is (`CSI 6 n`) and returns its 1-based column.
+/// Keys typed while waiting are kept in `pending` for the main loop.
+fn query_cursor_col(pending: &mut Vec<u8>) -> Option<usize> {
+    write_all(ffi::STDOUT_FILENO, b"\x1b[6n");
+    let mut got: Vec<u8> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    loop {
+        if let Some((col, a, b)) = find_cursor_report(&got) {
+            pending.extend_from_slice(&got[..a]);
+            pending.extend_from_slice(&got[b..]);
+            return Some(col);
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || !fd_readable(ffi::STDIN_FILENO, left.as_millis().max(1) as c_int) {
+            pending.extend_from_slice(&got);
+            return None;
+        }
+        let mut b = [0u8; 256];
+        // SAFETY: b is a valid buffer
+        let n = unsafe { ffi::read(ffi::STDIN_FILENO, b.as_mut_ptr() as *mut c_void, b.len()) };
+        if n <= 0 {
+            pending.extend_from_slice(&got);
+            return None;
+        }
+        got.extend_from_slice(&b[..n as usize]);
+    }
+}
+
 impl OverlayState {
     fn new() -> Self {
         Self { drawn_cols: 0 }
     }
 
-    fn clear(&mut self) {
+    /// Wrapping stays off while the overlay is drawn or erased: a wrap on the bottom row would
+    /// scroll the screen, and `CSI u` would then put the cursor one line below the text.
+    fn wrap_guard(seq: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>), autowrap: bool) {
+        seq.extend_from_slice(b"\x1b[u\x1b[?7l");
+        body(seq);
+        if autowrap {
+            seq.extend_from_slice(b"\x1b[?7h");
+        }
+        seq.extend_from_slice(b"\x1b[u");
+    }
+
+    fn clear(&mut self, autowrap: bool) {
         if self.drawn_cols > 0 {
-            let mut seq = Vec::with_capacity(16 + self.drawn_cols);
-            seq.extend_from_slice(b"\x1b[u");
-            seq.resize(seq.len() + self.drawn_cols, b' ');
-            seq.extend_from_slice(b"\x1b[u");
+            let n = self.drawn_cols;
+            let mut seq = Vec::with_capacity(24 + n);
+            Self::wrap_guard(&mut seq, |s| s.resize(s.len() + n, b' '), autowrap);
             write_all(ffi::STDOUT_FILENO, &seq);
             self.drawn_cols = 0;
         }
     }
 
-    fn draw(&mut self, ime: &Ime) {
-        self.clear();
-        let (rendered, cols) = ime.render_overlay();
-        if cols > 0 {
-            let mut seq = Vec::with_capacity(rendered.len() + 12);
+    fn draw(&mut self, ime: &Ime, autowrap: bool, pending: &mut Vec<u8>) {
+        self.clear(autowrap);
+        if ime.render_overlay(usize::MAX).1 == 0 {
+            return;
+        }
+        let cols = terminal_cols();
+        let room = match query_cursor_col(pending) {
+            Some(col) => cols.saturating_sub(col.saturating_sub(1)),
+            None => cols,
+        };
+        let (rendered, width) = ime.render_overlay(room);
+        if width > 0 {
+            let mut seq = Vec::with_capacity(rendered.len() + 24);
             seq.extend_from_slice(b"\x1b[s");
-            seq.extend_from_slice(rendered.as_bytes());
-            seq.extend_from_slice(b"\x1b[u");
+            Self::wrap_guard(&mut seq, |s| s.extend_from_slice(rendered.as_bytes()), autowrap);
+            // wrap_guard starts with CSI u, which here is the position just saved.
             write_all(ffi::STDOUT_FILENO, &seq);
-            self.drawn_cols = cols;
+            self.drawn_cols = width;
         }
     }
 }
@@ -333,13 +461,7 @@ fn parse_stdin_events(buf: &[u8]) -> Vec<KeyEvent> {
     events
 }
 
-/// `--home` (before any `--`): start in the user's home directory. The launcher starts apps in
-/// /usr/share/APPLaunch, so the .desktop entry passes this; run by hand, cp0-ime keeps the
-/// current directory.
-fn wants_home(args: &[String]) -> bool {
-    args.iter().take_while(|a| *a != "--").any(|a| a == "--home")
-}
-
+/// Starts in the user's home directory. The launcher starts apps in /usr/share/APPLaunch.
 fn change_to_home() {
     let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
         return;
@@ -350,9 +472,7 @@ fn change_to_home() {
 }
 
 fn main() {
-    if wants_home(&std::env::args().skip(1).collect::<Vec<_>>()) {
-        change_to_home();
-    }
+    change_to_home();
     let mut ws = Winsize {
         ws_row: 24,
         ws_col: 80,
@@ -446,6 +566,8 @@ fn main() {
     let mut buf = [0u8; 4096];
     let mut out_filter = OutputFilter::default();
     let mut filtered: Vec<u8> = Vec::with_capacity(buf.len() * 3);
+    // Keys read while waiting for a cursor position report.
+    let mut pending: Vec<u8> = Vec::new();
 
     loop {
         if WINCH_FLAG.swap(false, Ordering::SeqCst) {
@@ -461,7 +583,8 @@ fn main() {
         pfds[1].revents = 0;
 
         // SAFETY: pfds is a 2-element array
-        let rc = unsafe { ffi::poll(pfds.as_mut_ptr(), 2, 100) };
+        let timeout = if pending.is_empty() { 100 } else { 0 };
+        let rc = unsafe { ffi::poll(pfds.as_mut_ptr(), 2, timeout) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -475,13 +598,17 @@ fn main() {
             if n <= 0 {
                 break;
             }
-            overlay.clear();
+            overlay.clear(out_filter.autowrap);
             filtered.clear();
             out_filter.filter(&buf[..n as usize], &mut filtered);
             write_all(ffi::STDOUT_FILENO, &filtered);
-            overlay.draw(&ime);
+            // Draw once the child has finished writing, not after every chunk.
+            if !fd_readable(master, 5) {
+                overlay.draw(&ime, out_filter.autowrap, &mut pending);
+            }
         }
 
+        let mut input: Vec<u8> = std::mem::take(&mut pending);
         if (pfds[0].revents & ffi::POLLIN) != 0 {
             let n = unsafe {
                 ffi::read(
@@ -493,18 +620,21 @@ fn main() {
             if n <= 0 {
                 break;
             }
-            let events = parse_stdin_events(&buf[..n as usize]);
+            input.extend_from_slice(&buf[..n as usize]);
+        }
+        if !input.is_empty() {
+            let events = parse_stdin_events(&input);
             let mut forwarded = false;
             for ev in events {
                 let action = ime.handle_key(ev);
                 if !action.forward_to_pty.is_empty() {
-                    overlay.clear();
+                    overlay.clear(out_filter.autowrap);
                     write_all(master, &action.forward_to_pty);
                     forwarded = true;
                 }
             }
             if !forwarded {
-                overlay.draw(&ime);
+                overlay.draw(&ime, out_filter.autowrap, &mut pending);
             }
         }
 
@@ -515,7 +645,7 @@ fn main() {
         let mut status: c_int = 0;
         let w = unsafe { ffi::waitpid(pid, &mut status, ffi::WNOHANG) };
         if w == pid {
-            overlay.clear();
+            overlay.clear(out_filter.autowrap);
             drop(_raw_guard);
             let code = if ffi::wifexited(status) {
                 ffi::wexitstatus(status)
@@ -527,7 +657,7 @@ fn main() {
         }
     }
 
-    overlay.clear();
+    overlay.clear(out_filter.autowrap);
     drop(_raw_guard);
     unsafe { ffi::close(master) };
 
@@ -541,15 +671,30 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{wants_home, OutputFilter};
+    use super::{find_cursor_report, OutputFilter};
 
     #[test]
-    fn home_flag_only_before_double_dash() {
-        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(wants_home(&v(&["--home"])));
-        assert!(wants_home(&v(&["--home", "--", "vim"])));
-        assert!(!wants_home(&v(&[])));
-        assert!(!wants_home(&v(&["--", "ls", "--home"])));
+    fn cursor_report_is_found_among_keys() {
+        assert_eq!(find_cursor_report(b"\x1b[10;42R"), Some((42, 0, 8)));
+        assert_eq!(find_cursor_report(b"ka\x1b[3;7Rn"), Some((7, 2, 8)));
+        assert_eq!(find_cursor_report(b"\x1b[A\x1b[2;5R"), Some((5, 3, 9)));
+        assert_eq!(find_cursor_report(b"\x1b[A"), None);
+        assert_eq!(find_cursor_report(b"\x1b[10;4"), None);
+    }
+
+    #[test]
+    fn autowrap_follows_the_child() {
+        let mut f = OutputFilter::default();
+        let mut out = Vec::new();
+        assert!(f.autowrap);
+        f.filter(b"\x1b[?7l", &mut out);
+        assert!(!f.autowrap);
+        f.filter(b"\x1b[?25;7h", &mut out);
+        assert!(f.autowrap);
+        f.filter(b"\x1b[7l", &mut out); // not the private mode
+        assert!(f.autowrap);
+        f.filter(b"\x1b[?7l\x1bc", &mut out);
+        assert!(f.autowrap);
     }
 
     fn run(chunks: &[&[u8]]) -> Vec<u8> {

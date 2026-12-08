@@ -326,57 +326,147 @@ impl Ime {
         }
     }
 
-    /// Returns `(ansi_rendered, visible_column_width)`.
-    /// Returns `("", 0)` when in Direct mode.
-    pub fn render_overlay(&self) -> (String, usize) {
-        match &self.state {
-            State::Direct => (String::new(), 0),
+    /// Returns `(ansi_rendered, visible_column_width)`, at most `max_cols` wide.
+    /// Returns `("", 0)` when in Direct mode or when not even a 3-cell overlay fits.
+    ///
+    /// The overlay is drawn after the cursor and must not reach past the end of the line:
+    /// a wrap on the bottom row scrolls the screen, `CSI u` then restores to the old row and
+    /// every keystroke lands one line lower. When the text does not fit, composing text keeps
+    /// its tail (what is being typed) and conversion keeps the active segment; `<` / `>` mark the
+    /// cut side (ASCII, so its width is the same in every font).
+    pub fn render_overlay(&self, max_cols: usize) -> (String, usize) {
+        let (open, close, body, anchor) = match &self.state {
+            State::Direct => return (String::new(), 0),
             State::JapaneseIdle => {
                 let badge = self.mode.badge();
                 let bg = match self.mode {
                     KanaMode::Hiragana => "44;97",
                     KanaMode::Katakana => "45;97",
                 };
-                let ansi = format!("\x1b[{bg}m[{badge}]\x1b[0m");
-                (ansi, 2 + display_width(badge))
+                let width = 2 + display_width(badge);
+                if width > max_cols {
+                    return (String::new(), 0);
+                }
+                return (format!("\x1b[{bg}m[{badge}]\x1b[0m"), width);
             }
             State::Composing => {
                 let disp = self.buf.display();
-                let ansi = format!("\x1b[36m[\x1b[4m{disp}\x1b[24m]\x1b[0m");
-                (ansi, 2 + display_width(&disp))
+                // Default colour like the rest of the terminal; underline marks the text.
+                let body: Vec<(char, &'static str)> = disp.chars().map(|c| (c, "4")).collect();
+                ("0", "0", body, Anchor::End)
             }
             State::Converting {
                 segments,
                 active_seg,
                 ..
             } => {
-                let mut ansi = String::from("\x1b[33m[\x1b[0m");
-                let mut cols = 2usize;
+                let mut body: Vec<(char, &'static str)> = Vec::new();
+                let mut active_start = 0;
                 for (i, seg) in segments.iter().enumerate() {
-                    let cur = seg.current();
-                    cols += display_width(cur);
+                    let style = if i == *active_seg { "7" } else { "4" };
                     if i == *active_seg {
-                        ansi.push_str("\x1b[7m");
-                        ansi.push_str(cur);
-                        ansi.push_str("\x1b[0m");
-                    } else {
-                        ansi.push_str("\x1b[4m");
-                        ansi.push_str(cur);
-                        ansi.push_str("\x1b[0m");
+                        active_start = body.len();
                     }
+                    body.extend(seg.current().chars().map(|c| (c, style)));
                 }
                 if let Some(seg) = segments.get(*active_seg) {
                     if seg.candidates.len() > 1 {
                         let counter = format!("({}/{})", seg.selected + 1, seg.candidates.len());
-                        cols += display_width(&counter);
-                        ansi.push_str(&counter);
+                        let full: usize = 2
+                            + body.iter().map(|(c, _)| char_cols(*c)).sum::<usize>()
+                            + display_width(&counter);
+                        // The counter is the first thing to go when space is short.
+                        if full <= max_cols {
+                            body.extend(counter.chars().map(|c| (c, "0")));
+                        }
                     }
                 }
-                ansi.push_str("\x1b[33m]\x1b[0m");
-                (ansi, cols)
+                ("0", "0", body, Anchor::Start(active_start))
+            }
+        };
+        fit_overlay(open, close, &body, anchor, max_cols)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Anchor {
+    /// Keep the end of the text (composing: the part being typed).
+    End,
+    /// Keep the text from this index on (conversion: the active segment).
+    Start(usize),
+}
+
+fn char_cols(c: char) -> usize {
+    display_width(c.encode_utf8(&mut [0u8; 4]))
+}
+
+fn fit_overlay(
+    open: &str,
+    close: &str,
+    body: &[(char, &'static str)],
+    anchor: Anchor,
+    max_cols: usize,
+) -> (String, usize) {
+    if max_cols < 3 {
+        return (String::new(), 0);
+    }
+    let total: usize = body.iter().map(|(c, _)| char_cols(*c)).sum();
+    let inner = max_cols - 2;
+    // Which chars to show, and whether `<` / `>` go before / after them.
+    let (from, to, lead, trail) = if total <= inner {
+        (0, body.len(), false, false)
+    } else {
+        match anchor {
+            Anchor::End => {
+                let mut w = 1; // leading <
+                let mut from = body.len();
+                while from > 0 && w + char_cols(body[from - 1].0) <= inner {
+                    from -= 1;
+                    w += char_cols(body[from].0);
+                }
+                (from, body.len(), true, false)
+            }
+            Anchor::Start(start) => {
+                let start = start.min(body.len());
+                let lead = start > 0;
+                let mut w = usize::from(lead);
+                let rest: usize = body[start..].iter().map(|(c, _)| char_cols(*c)).sum();
+                let trail = w + rest > inner;
+                if trail {
+                    w += 1;
+                }
+                let mut to = start;
+                while to < body.len() && w + char_cols(body[to].0) <= inner {
+                    w += char_cols(body[to].0);
+                    to += 1;
+                }
+                (start, to, lead, trail)
             }
         }
+    };
+    let mut ansi = format!("\x1b[{open}m[");
+    let mut cols = 1;
+    if lead {
+        ansi.push('<');
+        cols += 1;
     }
+    let mut cur_style = "";
+    for (c, style) in &body[from..to] {
+        if *style != cur_style {
+            ansi.push_str(&format!("\x1b[0;{style}m"));
+            cur_style = style;
+        }
+        ansi.push(*c);
+        cols += char_cols(*c);
+    }
+    ansi.push_str(&format!("\x1b[0;{close}m"));
+    if trail {
+        ansi.push('>');
+        cols += 1;
+    }
+    ansi.push_str("]\x1b[0m");
+    cols += 1;
+    (ansi, cols)
 }
 
 fn is_composing_trigger(ch: char) -> bool {
@@ -412,6 +502,57 @@ fn key_to_bytes(key: &KeyEvent) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    fn visible(ansi: &str) -> String {
+        let mut out = String::new();
+        let mut esc = false;
+        for c in ansi.chars() {
+            if esc {
+                if c.is_ascii_alphabetic() {
+                    esc = false;
+                }
+            } else if c == '\x1b' {
+                esc = true;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn body(s: &str) -> Vec<(char, &'static str)> {
+        s.chars().map(|c| (c, "4")).collect()
+    }
+
+    #[test]
+    fn overlay_fits_unchanged_when_there_is_room() {
+        let (a, w) = fit_overlay("0", "0", &body("あいう"), Anchor::End, 45);
+        assert_eq!((visible(&a).as_str(), w), ("[あいう]", 8));
+    }
+
+    #[test]
+    fn composing_keeps_the_tail_within_the_line() {
+        // 7 cells left: "[" + "<" + 2 wide chars + "]" = 7
+        let (a, w) = fit_overlay("0", "0", &body("あいうえお"), Anchor::End, 7);
+        assert_eq!((visible(&a).as_str(), w), ("[<えお]", 7));
+        // Never wider than the room, even when a wide char does not fit exactly.
+        let (_, w) = fit_overlay("0", "0", &body("あいうえお"), Anchor::End, 8);
+        assert!(w <= 8);
+    }
+
+    #[test]
+    fn conversion_keeps_the_active_segment() {
+        let (a, w) = fit_overlay("0", "0", &body("日本語入力"), Anchor::Start(3), 7);
+        assert_eq!((visible(&a).as_str(), w), ("[<入力]", 7));
+        let (a, w) = fit_overlay("0", "0", &body("日本語入力"), Anchor::Start(0), 7);
+        assert_eq!((visible(&a).as_str(), w), ("[日本>]", 7));
+    }
+
+    #[test]
+    fn nothing_is_drawn_without_room() {
+        assert_eq!(fit_overlay("0", "0", &body("あ"), Anchor::End, 2).1, 0);
+        assert_eq!(fit_overlay("0", "0", &body("あ"), Anchor::End, 0).1, 0);
+    }
+
     use super::*;
 
     #[test]
