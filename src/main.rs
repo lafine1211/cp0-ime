@@ -333,7 +333,26 @@ fn parse_stdin_events(buf: &[u8]) -> Vec<KeyEvent> {
     events
 }
 
+/// `--home` (before any `--`): start in the user's home directory. The launcher starts apps in
+/// /usr/share/APPLaunch, so the .desktop entry passes this; run by hand, cp0-ime keeps the
+/// current directory.
+fn wants_home(args: &[String]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| a == "--home")
+}
+
+fn change_to_home() {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return;
+    };
+    if std::env::set_current_dir(&home).is_ok() {
+        std::env::set_var("PWD", &home);
+    }
+}
+
 fn main() {
+    if wants_home(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        change_to_home();
+    }
     let mut ws = Winsize {
         ws_row: 24,
         ws_col: 80,
@@ -522,7 +541,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::OutputFilter;
+    use super::{wants_home, OutputFilter};
+
+    #[test]
+    fn home_flag_only_before_double_dash() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(wants_home(&v(&["--home"])));
+        assert!(wants_home(&v(&["--home", "--", "vim"])));
+        assert!(!wants_home(&v(&[])));
+        assert!(!wants_home(&v(&["--", "ls", "--home"])));
+    }
 
     fn run(chunks: &[&[u8]]) -> Vec<u8> {
         let mut f = OutputFilter::default();

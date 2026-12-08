@@ -1,6 +1,6 @@
 [package]
 name = "cp0-ime"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Lightweight PTY Japanese Input FEP for CardputerZero built-in LCD terminal"
 

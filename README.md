@@ -20,7 +20,7 @@ CardputerZero は画面とキーボードの経路が 2 系統に分かれてお
 
 CardputerZero の初期イメージには Anthy（かな漢字変換エンジン・辞書）が入っていません。
 
-- **AppStore（または `sudo apt install ./cp0-ime_0.1.1_arm64.deb`）から入れる場合**: パッケージの依存関係（`Depends: anthy, libanthy1t64 | libanthy1`）により、必要な Anthy パッケージも自動でインストールされます。
+- **AppStore（または `sudo apt install ./cp0-ime_0.1.2_arm64.deb`）から入れる場合**: パッケージの依存関係（`Depends: anthy, libanthy1t64 | libanthy1`）により、必要な Anthy パッケージも自動でインストールされます。
 - **バイナリ単体を手動で配置する場合**: 事前に CardputerZero 上で以下のコマンドを実行して Anthy を導入してください。
 
 ```bash
@@ -55,6 +55,9 @@ cp0-ime
 
 # 特定のコマンド（例: vim）上で日本語入力を有効にして起動
 cp0-ime -- vim memo.txt
+
+# ホームディレクトリに移ってから起動（アプリ一覧の「JP Terminal」はこの形で起動します）
+cp0-ime --home
 ```
 
 ### 3. 日本語入力の流れ
